@@ -1,0 +1,173 @@
+---
+# Loki configuration for Pulselive Sports Platform log aggregation
+# Deployed via Helm chart in the monitoring namespace
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    s3:
+      endpoint: s3.eu-west-1.amazonaws.com
+      region: eu-west-1
+      bucketnames: pulselive-observability-production
+      insecure: false
+      sse_encryption: true
+  replication_factor: 3
+  ring:
+    kvstore:
+      store: memberlist
+
+memberlist:
+  join_members:
+    - loki-memberlist.monitoring.svc.cluster.local:7946
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+schema_config:
+  configs:
+    - from: "2024-01-01"
+      store: tsdb
+      object_store: s3
+      schema: v13
+      index:
+        prefix: loki_index_
+        period: 24h
+
+ruler:
+  alertmanager_url: http://kube-prometheus-stack-alertmanager.monitoring.svc.cluster.local:9093
+  enable_api: true
+  enable_alertmanager_v2: true
+  storage:
+    type: s3
+    s3:
+      bucketnames: pulselive-observability-production
+      region: eu-west-1
+  rule_path: /loki/rules
+  wal_dir: /loki/ruler-wal
+  ring:
+    kvstore:
+      store: memberlist
+
+  # Loki alerting rules for sports platform logs
+  # These complement Prometheus metric-based alerts with log-based detection
+  groups:
+    - name: sports_platform_logs
+      rules:
+        - alert: SportsPlatformHighErrorLogRate
+          expr: |
+            sum(rate({namespace="sports-platform"} |= "ERROR" [5m])) by (app) > 10
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "High error log rate in sports-platform namespace"
+            description: "App {{ $labels.app }} generating {{ $value }} errors/sec"
+
+        - alert: KafkaConsumerException
+          expr: |
+            sum(rate({namespace="kafka"} |= "ConsumerGroupException" [5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Kafka consumer exceptions detected"
+
+        - alert: DatabaseConnectionErrors
+          expr: |
+            sum(rate({namespace="sports-platform"} |= "connection refused" |= "postgres" [5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Database connection failures detected"
+            description: "Applications are failing to connect to PostgreSQL"
+
+        - alert: SecurityAuthFailures
+          expr: |
+            sum(rate({namespace="sports-platform"} |= "authentication failed" [5m])) > 5
+          for: 5m
+          labels:
+            severity: warning
+            team: security
+          annotations:
+            summary: "Elevated authentication failure rate"
+
+ingester:
+  chunk_idle_period: 5m
+  chunk_block_size: 262144
+  chunk_encoding: snappy
+  chunk_retain_period: 1m
+  max_transfer_retries: 0
+  wal:
+    enabled: true
+    dir: /loki/wal
+    flush_on_shutdown: true
+
+compactor:
+  working_directory: /loki/compactor
+  shared_store: s3
+  compaction_interval: 5m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  retention_delete_worker_count: 150
+
+limits_config:
+  # Retention periods by log stream labels
+  retention_period: 744h  # 31 days default
+  per_stream_rate_limit: 10MB
+  per_stream_rate_limit_burst: 20MB
+  ingestion_rate_mb: 64
+  ingestion_burst_size_mb: 128
+  max_streams_per_user: 10000
+  max_query_length: 721h
+  max_entries_limit_per_query: 50000
+  max_label_names_per_series: 30
+
+  # Override retention for specific streams
+  # (Production audit logs retained 90 days)
+  stream_retention:
+    - selector: '{namespace="sports-platform", log_type="audit"}'
+      priority: 1
+      period: 2160h  # 90 days
+
+    - selector: '{namespace="sports-platform", log_type="security"}'
+      priority: 2
+      period: 2160h  # 90 days
+
+    - selector: '{namespace="monitoring"}'
+      priority: 3
+      period: 336h  # 14 days
+
+# Pipeline stages for log enrichment
+pipeline_stages: []
+
+# Positions file for tracking read progress
+positions:
+  filename: /loki/positions.yaml
+
+# Clients (Promtail pushes to this endpoint)
+clients:
+  - url: http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push
+    tenant_id: sports-platform
+    batchwait: 1s
+    batchsize: 1048576
+    timeout: 10s
+    backoff_config:
+      min_period: 100ms
+      max_period: 10s
+      max_retries: 10

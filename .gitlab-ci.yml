@@ -1,0 +1,286 @@
+---
+# GitLab CI/CD Pipeline — Pulselive Sports Platform
+# Stages: lint → test → security-scan → build → deploy-via-argocd
+
+stages:
+  - lint
+  - test
+  - security-scan
+  - build
+  - deploy-staging
+  - deploy-production
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_BUILDKIT: "1"
+  IMAGE_REGISTRY: "${CI_REGISTRY}"
+  IMAGE_NAME: "${CI_REGISTRY_IMAGE}/sports-platform"
+  IMAGE_TAG: "${CI_COMMIT_SHA}"
+  ARGOCD_SERVER: "argocd.pulselive.internal"
+  ARGOCD_APP_STAGING: "sports-platform-staging"
+  ARGOCD_APP_PRODUCTION: "sports-platform"
+  SONAR_PROJECT_KEY: "pulselive_sports-platform"
+  PYTHON_VERSION: "3.11"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+default:
+  image: python:${PYTHON_VERSION}-slim
+  tags:
+    - kubernetes
+    - platform
+  interruptible: true
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+# ============================================================
+# Stage: lint
+# ============================================================
+
+python-lint:
+  stage: lint
+  script:
+    - pip install flake8 black isort mypy --quiet
+    - echo "Running flake8..."
+    - flake8 scripts/ tests/ --max-line-length=100 --extend-ignore=E203,W503
+    - echo "Checking black formatting..."
+    - black --check scripts/ tests/
+    - echo "Checking import order..."
+    - isort --check-only scripts/ tests/
+  rules:
+    - changes:
+        - "scripts/**/*.py"
+        - "tests/**/*.py"
+
+terraform-lint:
+  stage: lint
+  image: hashicorp/terraform:1.6
+  script:
+    - terraform -chdir=terraform fmt -check -recursive
+    - terraform -chdir=terraform validate
+  rules:
+    - changes:
+        - "terraform/**/*.tf"
+
+yaml-lint:
+  stage: lint
+  script:
+    - pip install yamllint --quiet
+    - yamllint -d relaxed argocd/ observability/*.yml
+  rules:
+    - changes:
+        - "argocd/**"
+        - "observability/**/*.yml"
+
+# ============================================================
+# Stage: test
+# ============================================================
+
+unit-tests:
+  stage: test
+  script:
+    - pip install -r requirements.txt --quiet
+    - python -m pytest tests/ -v
+        --junitxml=junit/test-results.xml
+        --cov=scripts
+        --cov-report=xml:coverage.xml
+        --cov-report=term-missing
+        --cov-fail-under=80
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    when: always
+    reports:
+      junit: junit/test-results.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ============================================================
+# Stage: security-scan
+# ============================================================
+
+sonarqube-scan:
+  stage: security-scan
+  image: sonarsource/sonar-scanner-cli:latest
+  variables:
+    SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+    GIT_DEPTH: "0"
+  script:
+    - sonar-scanner
+        -Dsonar.projectKey=${SONAR_PROJECT_KEY}
+        -Dsonar.projectName="Pulselive Sports Platform"
+        -Dsonar.sources=scripts
+        -Dsonar.tests=tests
+        -Dsonar.python.coverage.reportPaths=coverage.xml
+        -Dsonar.python.xunit.reportPath=junit/test-results.xml
+        -Dsonar.qualitygate.wait=true
+  dependencies:
+    - unit-tests
+  allow_failure: false
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+container-scan:
+  stage: security-scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy image
+        --exit-code 1
+        --severity CRITICAL,HIGH
+        --no-progress
+        --format json
+        --output trivy-results.json
+        ${IMAGE_NAME}:${IMAGE_TAG}
+  allow_failure: false
+  artifacts:
+    reports:
+      container_scanning: trivy-results.json
+    when: always
+  needs:
+    - build-image
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+dependency-scan:
+  stage: security-scan
+  script:
+    - pip install safety bandit --quiet
+    - safety check -r requirements.txt --output json > safety-report.json || true
+    - bandit -r scripts/ -f json -o bandit-report.json || true
+    - cat safety-report.json bandit-report.json
+  artifacts:
+    paths:
+      - safety-report.json
+      - bandit-report.json
+    when: always
+    expire_in: 1 week
+
+# ============================================================
+# Stage: build
+# ============================================================
+
+build-image:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - |
+      docker build \
+        --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+        --build-arg VCS_REF=${CI_COMMIT_SHA} \
+        --build-arg VERSION=${CI_COMMIT_TAG:-${CI_COMMIT_SHORT_SHA}} \
+        --label "org.opencontainers.image.created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+        --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+        --label "org.opencontainers.image.version=${CI_COMMIT_TAG:-${CI_COMMIT_SHORT_SHA}}" \
+        --cache-from ${IMAGE_NAME}:latest \
+        --tag ${IMAGE_NAME}:${IMAGE_TAG} \
+        --tag ${IMAGE_NAME}:latest \
+        .
+    - docker push ${IMAGE_NAME}:${IMAGE_TAG}
+    - docker push ${IMAGE_NAME}:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# ============================================================
+# Stage: deploy-staging
+# ============================================================
+
+deploy-staging:
+  stage: deploy-staging
+  image: argoproj/argocd:latest
+  environment:
+    name: staging
+    url: https://sports-platform.staging.pulselive.com
+  script:
+    - argocd login ${ARGOCD_SERVER}
+        --username ${ARGOCD_USERNAME}
+        --password ${ARGOCD_PASSWORD}
+        --insecure
+    - argocd app set ${ARGOCD_APP_STAGING}
+        --helm-set image.tag=${IMAGE_TAG}
+    - argocd app sync ${ARGOCD_APP_STAGING}
+        --timeout 300
+        --prune
+        --force
+    - argocd app wait ${ARGOCD_APP_STAGING}
+        --timeout 300
+        --health
+  dependencies:
+    - build-image
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ============================================================
+# Stage: deploy-production
+# ============================================================
+
+deploy-production:
+  stage: deploy-production
+  image: argoproj/argocd:latest
+  environment:
+    name: production
+    url: https://sports-platform.pulselive.com
+  script:
+    - argocd login ${ARGOCD_SERVER}
+        --username ${ARGOCD_USERNAME}
+        --password ${ARGOCD_PASSWORD}
+        --insecure
+    - argocd app set ${ARGOCD_APP_PRODUCTION}
+        --helm-set image.tag=${IMAGE_TAG}
+    - argocd app sync ${ARGOCD_APP_PRODUCTION}
+        --timeout 600
+        --prune
+    - argocd app wait ${ARGOCD_APP_PRODUCTION}
+        --timeout 600
+        --health
+  when: manual
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+# ============================================================
+# Post-deploy verification
+# ============================================================
+
+smoke-test-staging:
+  stage: deploy-staging
+  script:
+    - pip install requests --quiet
+    - |
+      python3 -c "
+      import requests, sys, time
+      base_url = 'https://sports-platform.staging.pulselive.com'
+      endpoints = ['/health', '/api/v1/sports', '/api/v1/events/live']
+      failed = 0
+      for ep in endpoints:
+          try:
+              r = requests.get(f'{base_url}{ep}', timeout=10, verify=False)
+              status = 'OK' if r.status_code < 400 else 'FAIL'
+              print(f'{status}: {ep} -> {r.status_code}')
+              if r.status_code >= 400:
+                  failed += 1
+          except Exception as e:
+              print(f'ERROR: {ep} -> {e}')
+              failed += 1
+      sys.exit(failed)
+      "
+  needs:
+    - deploy-staging
+  allow_failure: false

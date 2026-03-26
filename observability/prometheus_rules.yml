@@ -1,0 +1,262 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sports-platform-slo-rules
+  namespace: monitoring
+  labels:
+    app: kube-prometheus-stack
+    release: kube-prometheus-stack
+spec:
+  groups:
+    # ==========================================
+    # SLO: API Availability (Target: 99.9%)
+    # ==========================================
+    - name: sports_platform.slo.availability
+      interval: 30s
+      rules:
+        - record: sports_platform:http_requests_total:rate5m
+          expr: |
+            sum by (service, status_code) (
+              rate(http_requests_total{namespace="sports-platform"}[5m])
+            )
+
+        - record: sports_platform:http_error_rate:rate5m
+          expr: |
+            sum by (service) (
+              rate(http_requests_total{namespace="sports-platform", status_code=~"5.."}[5m])
+            )
+            /
+            sum by (service) (
+              rate(http_requests_total{namespace="sports-platform"}[5m])
+            )
+
+        - alert: SportsAPIHighErrorRate
+          expr: sports_platform:http_error_rate:rate5m > 0.001
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            slo: availability
+          annotations:
+            summary: "Sports Platform API error rate above SLO threshold"
+            description: |
+              Service {{ $labels.service }} has error rate {{ $value | humanizePercentage }}
+              which exceeds the 99.9% availability SLO (0.1% error budget).
+            runbook_url: "https://wiki.pulselive.com/runbooks/api-high-error-rate"
+            dashboard: "https://grafana.pulselive.internal/d/sports-platform"
+
+        - alert: SportsPlatformSLOBudgetBurning
+          expr: |
+            (
+              sum(rate(http_requests_total{namespace="sports-platform", status_code=~"5.."}[1h]))
+              /
+              sum(rate(http_requests_total{namespace="sports-platform"}[1h]))
+            ) > 0.014
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+            slo: availability
+          annotations:
+            summary: "SLO error budget burning too fast"
+            description: |
+              Current 1-hour error rate would exhaust monthly error budget within 2 days.
+              Immediate investigation required.
+
+    # ==========================================
+    # SLO: API Latency P99 < 500ms
+    # ==========================================
+    - name: sports_platform.slo.latency
+      interval: 30s
+      rules:
+        - record: sports_platform:http_request_duration_p99:rate5m
+          expr: |
+            histogram_quantile(0.99,
+              sum by (service, le) (
+                rate(http_request_duration_seconds_bucket{namespace="sports-platform"}[5m])
+              )
+            )
+
+        - record: sports_platform:http_request_duration_p95:rate5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (service, le) (
+                rate(http_request_duration_seconds_bucket{namespace="sports-platform"}[5m])
+              )
+            )
+
+        - alert: SportsAPIHighLatencyP99
+          expr: sports_platform:http_request_duration_p99:rate5m > 0.5
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+            slo: latency
+          annotations:
+            summary: "Sports Platform API P99 latency exceeds 500ms SLO"
+            description: |
+              Service {{ $labels.service }} P99 latency is {{ $value | humanizeDuration }}
+              which exceeds the 500ms SLO target.
+
+        - alert: SportsAPIHighLatencyP95
+          expr: sports_platform:http_request_duration_p95:rate5m > 0.3
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+            slo: latency
+          annotations:
+            summary: "Sports Platform API P95 latency exceeds 300ms"
+            description: |
+              Service {{ $labels.service }} P95 latency is {{ $value | humanizeDuration }}.
+
+    # ==========================================
+    # EKS Node Health
+    # ==========================================
+    - name: sports_platform.eks.node_health
+      interval: 60s
+      rules:
+        - alert: EKSNodeHighCPU
+          expr: |
+            (
+              1 - avg by (node) (
+                rate(node_cpu_seconds_total{mode="idle"}[5m])
+              )
+            ) > 0.85
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+            component: eks
+          annotations:
+            summary: "EKS node CPU usage above 85%"
+            description: |
+              Node {{ $labels.node }} CPU utilization is {{ $value | humanizePercentage }}.
+              Karpenter may need to scale out additional nodes.
+            runbook_url: "https://wiki.pulselive.com/runbooks/eks-node-high-cpu"
+
+        - alert: EKSNodeHighMemory
+          expr: |
+            (
+              1 - (
+                node_memory_MemAvailable_bytes
+                / node_memory_MemTotal_bytes
+              )
+            ) > 0.90
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            component: eks
+          annotations:
+            summary: "EKS node memory above 90%"
+            description: |
+              Node {{ $labels.node }} memory pressure detected.
+              Available: {{ $value | humanizePercentage }} used.
+
+        - alert: EKSNodeDiskPressure
+          expr: |
+            (
+              1 - (
+                node_filesystem_avail_bytes{mountpoint="/"}
+                / node_filesystem_size_bytes{mountpoint="/"}
+              )
+            ) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+            component: eks
+          annotations:
+            summary: "EKS node disk usage above 85%"
+            description: "Node {{ $labels.node }} disk at {{ $value | humanizePercentage }}."
+
+        - alert: EKSNodeNotReady
+          expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            component: eks
+          annotations:
+            summary: "EKS node not ready"
+            description: "Node {{ $labels.node }} has been NotReady for 5+ minutes."
+
+    # ==========================================
+    # Kafka / MSK Health
+    # ==========================================
+    - name: sports_platform.kafka.health
+      interval: 30s
+      rules:
+        - alert: KafkaConsumerLagHigh
+          expr: |
+            kafka_consumer_group_lag{
+              namespace="kafka",
+              topic=~"sports.events.live|sports.scores.updates"
+            } > 500
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            component: kafka
+          annotations:
+            summary: "Kafka consumer lag too high for live sports topics"
+            description: |
+              Consumer group {{ $labels.consumergroup }} on topic {{ $labels.topic }}
+              partition {{ $labels.partition }} has lag of {{ $value }} messages.
+
+        - alert: KafkaBrokerDown
+          expr: kafka_brokers < 3
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+            component: kafka
+          annotations:
+            summary: "Kafka broker(s) offline"
+            description: "Expected 3 brokers but only {{ $value }} are active."
+
+        - alert: KafkaUnderReplicatedPartitions
+          expr: kafka_server_replicaManager_UnderReplicatedPartitions > 0
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+            component: kafka
+          annotations:
+            summary: "Kafka has under-replicated partitions"
+            description: "{{ $value }} partitions are under-replicated."
+
+    # ==========================================
+    # Certificate Expiry
+    # ==========================================
+    - name: sports_platform.tls.certificates
+      rules:
+        - alert: SSLCertificateExpirySoon
+          expr: |
+            ssl_certificate_expiry_seconds{namespace="sports-platform"} < (14 * 24 * 3600)
+          for: 1h
+          labels:
+            severity: warning
+            team: platform
+            component: tls
+          annotations:
+            summary: "TLS certificate expiring within 14 days"
+            description: |
+              Certificate for {{ $labels.domain }} expires in
+              {{ $value | humanizeDuration }}.
+
+        - alert: SSLCertificateExpiryCritical
+          expr: |
+            ssl_certificate_expiry_seconds{namespace="sports-platform"} < (7 * 24 * 3600)
+          for: 1h
+          labels:
+            severity: critical
+            team: platform
+            component: tls
+          annotations:
+            summary: "TLS certificate expiring within 7 days — CRITICAL"
+            description: |
+              Certificate for {{ $labels.domain }} expires in
+              {{ $value | humanizeDuration }}. Immediate rotation required.
